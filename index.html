@@ -466,6 +466,13 @@
               </div>
             </div>
 
+            <!-- 文字区域宽度 -->
+            <div>
+              <label class="block text-sm text-muted mb-2">文字区域宽度 <span id="textBoxWidthVal" class="text-accent">60%</span></label>
+              <input type="range" id="textBoxWidth" min="10" max="95" value="60" class="w-full">
+              <p class="text-xs text-muted/60 mt-1 text-center">文字在区域内自动换行，也可拖拽画布两侧把手调整</p>
+            </div>
+
             <!-- 位置调整 -->
             <div>
               <label class="block text-sm text-muted mb-2">位置</label>
@@ -578,13 +585,16 @@
       shadowColor: '#000000',
       textX: 0.5, // 0-1 相对位置
       textY: 0.5,
+      textBoxWidth: 0.6, // 文字区域宽度（占画布宽度比例 0.1-0.95）
 
       // 拖拽
       isDragging: false,
+      dragHandle: null, // 'body' | 'left' | 'right'
       dragStartX: 0,
       dragStartY: 0,
       originalTextX: 0,
-      originalTextY: 0
+      originalTextY: 0,
+      dragAnchorX: 0 // resize 时固定的对侧边缘（画布像素）
     };
 
     // ===== DOM 元素 =====
@@ -648,7 +658,7 @@
     }
 
     // ===== 渲染 =====
-    function render() {
+    function render(showGuides = true) {
       ctx.clearRect(0, 0, canvas.width, canvas.height);
 
       // 绘制背景
@@ -658,8 +668,8 @@
         drawGeneratedBackground();
       }
 
-      // 绘制文字
-      drawText();
+      // 绘制文字（含编辑辅助线；导出时传 false 隐藏）
+      drawText(showGuides);
     }
 
     function drawGeneratedBackground() {
@@ -724,19 +734,57 @@
       ctx.drawImage(img, drawX, drawY, drawWidth, drawHeight);
     }
 
-    function drawText() {
+    // 按文字区域宽度自动换行：保留 \n 手动分段，中英文混排优先在空格处断行
+    function wrapText(text, maxWidth) {
+      const result = [];
+      const paragraphs = String(text).split('\n');
+
+      for (const paragraph of paragraphs) {
+        if (paragraph === '') {
+          result.push('');
+          continue;
+        }
+
+        let line = '';
+        for (const ch of paragraph) {
+          const test = line + ch;
+          if (line === '' || ctx.measureText(test).width <= maxWidth) {
+            line = test;
+          } else {
+            const spaceIdx = line.lastIndexOf(' ');
+            if (spaceIdx > 0) {
+              result.push(line.slice(0, spaceIdx));
+              line = line.slice(spaceIdx + 1) + ch;
+            } else {
+              result.push(line);
+              line = ch;
+            }
+          }
+        }
+        result.push(line);
+      }
+      return result;
+    }
+
+    function drawText(showGuides = true) {
       const text = state.text;
       if (!text.trim()) return;
 
-      const x = state.textX * canvas.width;
-      const y = state.textY * canvas.height;
+      const boxWidth = state.textBoxWidth * canvas.width;
+      const cx = state.textX * canvas.width;
+      const cy = state.textY * canvas.height;
 
       ctx.save();
 
-      // 设置字体
+      // 设置字体（换行测量依赖该字体）
       ctx.font = `${state.fontWeight} ${state.fontSize}px "${state.fontFamily}"`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
+
+      const lines = wrapText(text, boxWidth);
+      const lineHeight = state.fontSize * 1.3;
+      const totalHeight = lines.length * lineHeight;
+      const startY = cy - totalHeight / 2 + lineHeight / 2;
 
       // 阴影
       if (state.shadowBlur > 0) {
@@ -746,34 +794,44 @@
         ctx.shadowOffsetY = state.shadowBlur / 3;
       }
 
-      // 描边
+      // 先描边全部行、再填充全部行，避免相邻行描边互相覆盖
       if (state.strokeWidth > 0) {
         ctx.strokeStyle = state.strokeColor;
         ctx.lineWidth = state.strokeWidth * 2;
         ctx.lineJoin = 'round';
-        drawMultilineText(text, x, y, true);
+        lines.forEach((line, i) => ctx.strokeText(line, cx, startY + i * lineHeight));
       }
 
-      // 填充
       ctx.fillStyle = state.textColor;
-      drawMultilineText(text, x, y, false);
+      lines.forEach((line, i) => ctx.fillText(line, cx, startY + i * lineHeight));
 
       ctx.restore();
+
+      if (showGuides) drawTextGuides(cx, cy, boxWidth, totalHeight);
     }
 
-    function drawMultilineText(text, x, y, isStroke) {
-      const lines = text.split('\n');
-      const lineHeight = state.fontSize * 1.3;
-      const totalHeight = lines.length * lineHeight;
-      const startY = y - totalHeight / 2 + lineHeight / 2;
+    // 编辑辅助线：虚线框 + 左右把手（仅屏幕预览，不进入导出）
+    function drawTextGuides(cx, cy, boxWidth, totalHeight) {
+      const left = cx - boxWidth / 2;
+      const right = cx + boxWidth / 2;
+      const top = cy - totalHeight / 2;
+      const pad = 8;
+      const handleSize = 10;
 
-      lines.forEach((line, i) => {
-        if (isStroke) {
-          ctx.strokeText(line, x, startY + i * lineHeight);
-        } else {
-          ctx.fillText(line, x, startY + i * lineHeight);
-        }
+      ctx.save();
+      ctx.strokeStyle = 'rgba(232, 168, 56, 0.75)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([6, 4]);
+      ctx.strokeRect(left - pad, top - pad, boxWidth + pad * 2, totalHeight + pad * 2);
+      ctx.setLineDash([]);
+
+      [left - pad, right + pad].forEach(hx => {
+        ctx.fillStyle = '#e8a838';
+        ctx.fillRect(hx - handleSize / 2, cy - handleSize / 2, handleSize, handleSize);
+        ctx.strokeStyle = '#0f1419';
+        ctx.strokeRect(hx - handleSize / 2, cy - handleSize / 2, handleSize, handleSize);
       });
+      ctx.restore();
     }
 
     // ===== 事件绑定 =====
@@ -878,6 +936,7 @@
 
       bindSlider('fontSize', 'fontSizeVal', v => { state.fontSize = v; render(); }, 'px');
       bindSlider('fontWeight', 'fontWeightVal', v => { state.fontWeight = v; render(); });
+      bindSlider('textBoxWidth', 'textBoxWidthVal', v => { state.textBoxWidth = v / 100; render(); }, '%');
       bindSlider('strokeWidth', 'strokeVal', v => { state.strokeWidth = v; render(); }, 'px');
       bindSlider('shadowBlur', 'shadowVal', v => { state.shadowBlur = v; render(); }, 'px');
 
@@ -904,10 +963,7 @@
       // 位置预设
       document.querySelectorAll('.pos-btn').forEach(btn => {
         btn.addEventListener('click', () => {
-          document.querySelectorAll('.pos-btn').forEach(b => {
-            b.classList.remove('bg-accent/20', 'border-accent', 'text-accent');
-            b.classList.add('border-border');
-          });
+          clearPosButtons();
           btn.classList.add('bg-accent/20', 'border-accent', 'text-accent');
           btn.classList.remove('border-border');
 
@@ -1006,18 +1062,42 @@
       const scaleY = canvas.height / rect.height;
       const x = (e.clientX - rect.left) * scaleX;
       const y = (e.clientY - rect.top) * scaleY;
+      const tol = 16 * scaleX; // 显示上约 16px 的命中容差
 
-      // 检测是否点击在文字区域
       ctx.font = `${state.fontWeight} ${state.fontSize}px "${state.fontFamily}"`;
-      const lines = state.text.split('\n');
+      const boxWidth = state.textBoxWidth * canvas.width;
+      const lines = wrapText(state.text, boxWidth);
       const lineHeight = state.fontSize * 1.3;
-      const maxWidth = Math.max(...lines.map(l => ctx.measureText(l).width));
-      const textHeight = lines.length * lineHeight;
+      const totalHeight = lines.length * lineHeight;
+      const cx = state.textX * canvas.width;
+      const cy = state.textY * canvas.height;
+      const left = cx - boxWidth / 2;
+      const right = cx + boxWidth / 2;
+      const top = cy - totalHeight / 2;
+      const bottom = cy + totalHeight / 2;
 
-      const textX = state.textX * canvas.width;
-      const textY = state.textY * canvas.height;
+      // 优先检测左右把手（位于虚线框外 8px）
+      if (Math.abs(y - cy) < tol) {
+        if (Math.abs(x - (left - 8)) < tol) {
+          state.dragHandle = 'left';
+          state.dragAnchorX = right; // 固定右边缘
+          state.isDragging = true;
+          canvas.style.cursor = 'ew-resize';
+          return;
+        }
+        if (Math.abs(x - (right + 8)) < tol) {
+          state.dragHandle = 'right';
+          state.dragAnchorX = left; // 固定左边缘
+          state.isDragging = true;
+          canvas.style.cursor = 'ew-resize';
+          return;
+        }
+      }
 
-      if (Math.abs(x - textX) < maxWidth / 2 + 20 && Math.abs(y - textY) < textHeight / 2 + 20) {
+      // 再检测文字区域内部（整体移动）
+      if (x >= left - tol && x <= right + tol && y >= top - tol && y <= bottom + tol) {
+        clearPosButtons(); // 拖动后预设位置不再高亮
+        state.dragHandle = 'body';
         state.isDragging = true;
         state.dragStartX = x;
         state.dragStartY = y;
@@ -1036,38 +1116,73 @@
       const x = (e.clientX - rect.left) * scaleX;
       const y = (e.clientY - rect.top) * scaleY;
 
-      const dx = x - state.dragStartX;
-      const dy = y - state.dragStartY;
+      if (state.dragHandle === 'body') {
+        const dx = x - state.dragStartX;
+        const dy = y - state.dragStartY;
+        state.textX = Math.max(0.1, Math.min(0.9, state.originalTextX + dx / canvas.width));
+        state.textY = Math.max(0.1, Math.min(0.9, state.originalTextY + dy / canvas.height));
+      } else {
+        // 把手 resize：固定对侧边缘，仅改变宽度与中心，避免连续拖动漂移
+        clearPosButtons();
+        const anchor = state.dragAnchorX;
+        const minW = canvas.width * 0.1;
+        const maxW = canvas.width * 0.95;
+        let newWidth;
 
-      state.textX = Math.max(0.1, Math.min(0.9, state.originalTextX + dx / canvas.width));
-      state.textY = Math.max(0.1, Math.min(0.9, state.originalTextY + dy / canvas.height));
+        if (state.dragHandle === 'right') {
+          newWidth = Math.max(minW, Math.min(maxW, x - anchor));
+          state.textX = (anchor + newWidth / 2) / canvas.width;
+        } else {
+          newWidth = Math.max(minW, Math.min(maxW, anchor - x));
+          state.textX = (anchor - newWidth / 2) / canvas.width;
+        }
+        state.textBoxWidth = newWidth / canvas.width;
+        syncTextBoxSlider();
+      }
 
       render();
     }
 
     function endDrag() {
       state.isDragging = false;
+      state.dragHandle = null;
       canvas.style.cursor = 'default';
+    }
+
+    // 把手拖拽后同步宽度滑块与数值显示
+    function syncTextBoxSlider() {
+      const pct = Math.round(state.textBoxWidth * 100);
+      document.getElementById('textBoxWidth').value = pct;
+      document.getElementById('textBoxWidthVal').textContent = pct + '%';
+    }
+
+    // 清除九宫格预设按钮高亮
+    function clearPosButtons() {
+      document.querySelectorAll('.pos-btn').forEach(b => {
+        b.classList.remove('bg-accent/20', 'border-accent', 'text-accent');
+        b.classList.add('border-border');
+      });
     }
 
     // ===== 下载功能 =====
     function downloadImage() {
+      render(false); // 导出前隐藏编辑辅助线
       const link = document.createElement('a');
       link.download = `图文工坊_${Date.now()}.png`;
       link.href = canvas.toDataURL('image/png');
       link.click();
+      render(); // 恢复辅助线
       showToast('图片下载成功', 'success');
     }
 
     // ===== 复制功能 =====
     async function copyImage() {
-      const btn = document.getElementById('copyBtn');
-
       // 尝试使用现代 Clipboard API
       if (navigator.clipboard && navigator.clipboard.write) {
         try {
           // 确保字体已加载再导出
           await document.fonts.load(`${state.fontWeight} ${state.fontSize}px "${state.fontFamily}"`);
+          render(false); // 导出前隐藏编辑辅助线
 
           const blob = await new Promise((resolve, reject) => {
             canvas.toBlob(b => {
@@ -1079,8 +1194,10 @@
           const item = new ClipboardItem({ 'image/png': blob });
           await navigator.clipboard.write([item]);
 
+          render(); // 恢复辅助线
           showToast('图片已复制到剪贴板', 'success');
         } catch (err) {
+          render(); // 出错也要恢复辅助线
           console.error('复制失败:', err);
           showToast('复制失败，请重试', 'error');
         }
