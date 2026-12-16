@@ -539,7 +539,11 @@
           </div>
           <div id="canvasContainer"
             class="rounded-lg overflow-hidden flex items-center justify-center min-h-[300px] md:min-h-[500px]">
-            <canvas id="mainCanvas"></canvas>
+            <div id="canvasWrapper" class="relative">
+              <canvas id="mainCanvas"></canvas>
+              <!-- 双击文字时出现的就地编辑器 -->
+              <textarea id="inlineEditor" class="hidden absolute" spellcheck="false" aria-label="画布文字编辑"></textarea>
+            </div>
           </div>
         </div>
       </main>
@@ -594,13 +598,19 @@
       dragStartY: 0,
       originalTextX: 0,
       originalTextY: 0,
-      dragAnchorX: 0 // resize 时固定的对侧边缘（画布像素）
+      dragAnchorX: 0, // resize 时固定的对侧边缘（画布像素）
+
+      // 双击就地编辑
+      isEditing: false,
+      editingOriginalText: ''
     };
 
     // ===== DOM 元素 =====
     const canvas = document.getElementById('mainCanvas');
     const ctx = canvas.getContext('2d');
     const canvasContainer = document.getElementById('canvasContainer');
+    const canvasWrapper = document.getElementById('canvasWrapper');
+    const editor = document.getElementById('inlineEditor');
 
     // ===== Toast 功能 =====
     function showToast(message, type = 'success') {
@@ -653,8 +663,11 @@
 
       canvas.style.width = `${state.canvasWidth * scale}px`;
       canvas.style.height = `${state.canvasHeight * scale}px`;
+      canvasWrapper.style.width = canvas.style.width;
+      canvasWrapper.style.height = canvas.style.height;
 
       document.getElementById('canvasSize').textContent = `${state.canvasWidth} x ${state.canvasHeight}`;
+      if (state.isEditing) syncEditorStyle(); // 编辑中窗口缩放时同步编辑器
     }
 
     // ===== 渲染 =====
@@ -668,8 +681,12 @@
         drawGeneratedBackground();
       }
 
-      // 绘制文字（含编辑辅助线；导出时传 false 隐藏）
-      drawText(showGuides);
+      // 编辑态由 textarea 覆盖层显示文字，画布不再重复绘制；其余情况正常绘制
+      if (state.isEditing) {
+        syncEditorStyle();
+      } else {
+        drawText(showGuides);
+      }
     }
 
     function drawGeneratedBackground() {
@@ -984,6 +1001,34 @@
       canvas.addEventListener('mouseup', endDrag);
       canvas.addEventListener('mouseleave', endDrag);
 
+      // 双击文字区域就地编辑
+      canvas.addEventListener('dblclick', e => {
+        if (state.isEditing) return;
+        const { x, y, scaleX } = getCanvasPoint(e);
+        const tol = 20 * scaleX; // 显示上约 20px 的命中容差
+        const { left, right, top, bottom } = getTextLayout();
+        if (x >= left - tol && x <= right + tol && y >= top - tol && y <= bottom + tol) {
+          startEdit();
+        }
+      });
+
+      // 编辑器输入实时同步，失焦/Esc/Ctrl+Enter 退出
+      editor.addEventListener('input', () => {
+        state.text = editor.value;
+        document.getElementById('textContent').value = editor.value;
+        autoSizeEditor();
+      });
+      editor.addEventListener('blur', () => finishEdit(true));
+      editor.addEventListener('keydown', e => {
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          finishEdit(false); // 取消编辑，恢复原文
+        } else if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+          e.preventDefault();
+          finishEdit(true);
+        }
+      });
+
       // 触摸支持
       canvas.addEventListener('touchstart', e => { e.preventDefault(); startDrag(e.touches[0]); });
       canvas.addEventListener('touchmove', e => { e.preventDefault(); drag(e.touches[0]); });
@@ -1055,15 +1100,20 @@
       reader.readAsDataURL(file);
     }
 
-    // ===== 拖拽功能 =====
-    function startDrag(e) {
+    // 鼠标/触摸事件 → 画布实际像素坐标
+    function getCanvasPoint(e) {
       const rect = canvas.getBoundingClientRect();
       const scaleX = canvas.width / rect.width;
       const scaleY = canvas.height / rect.height;
-      const x = (e.clientX - rect.left) * scaleX;
-      const y = (e.clientY - rect.top) * scaleY;
-      const tol = 16 * scaleX; // 显示上约 16px 的命中容差
+      return {
+        x: (e.clientX - rect.left) * scaleX,
+        y: (e.clientY - rect.top) * scaleY,
+        scaleX
+      };
+    }
 
+    // 当前文字块布局（画布像素坐标），拖拽命中与双击编辑共用
+    function getTextLayout() {
       ctx.font = `${state.fontWeight} ${state.fontSize}px "${state.fontFamily}"`;
       const boxWidth = state.textBoxWidth * canvas.width;
       const lines = wrapText(state.text, boxWidth);
@@ -1071,10 +1121,21 @@
       const totalHeight = lines.length * lineHeight;
       const cx = state.textX * canvas.width;
       const cy = state.textY * canvas.height;
-      const left = cx - boxWidth / 2;
-      const right = cx + boxWidth / 2;
-      const top = cy - totalHeight / 2;
-      const bottom = cy + totalHeight / 2;
+      return {
+        boxWidth, lines, lineHeight, totalHeight, cx, cy,
+        left: cx - boxWidth / 2,
+        right: cx + boxWidth / 2,
+        top: cy - totalHeight / 2,
+        bottom: cy + totalHeight / 2
+      };
+    }
+
+    // ===== 拖拽功能 =====
+    function startDrag(e) {
+      if (state.isEditing) return; // 编辑中禁用拖拽
+      const { x, y, scaleX } = getCanvasPoint(e);
+      const tol = 16 * scaleX; // 显示上约 16px 的命中容差
+      const { cx, cy, left, right, top, bottom } = getTextLayout();
 
       // 优先检测左右把手（位于虚线框外 8px）
       if (Math.abs(y - cy) < tol) {
@@ -1110,11 +1171,7 @@
     function drag(e) {
       if (!state.isDragging) return;
 
-      const rect = canvas.getBoundingClientRect();
-      const scaleX = canvas.width / rect.width;
-      const scaleY = canvas.height / rect.height;
-      const x = (e.clientX - rect.left) * scaleX;
-      const y = (e.clientY - rect.top) * scaleY;
+      const { x, y } = getCanvasPoint(e);
 
       if (state.dragHandle === 'body') {
         const dx = x - state.dragStartX;
@@ -1164,8 +1221,80 @@
       });
     }
 
+    // ===== 双击就地编辑 =====
+    function startEdit() {
+      if (state.isEditing) return;
+      state.editingOriginalText = state.text;
+      state.isEditing = true;
+      editor.value = state.text;
+      editor.classList.remove('hidden');
+      render(); // 隐藏画布文字并同步编辑器样式
+      editor.focus();
+      editor.select();
+      autoSizeEditor();
+    }
+
+    function finishEdit(save = true) {
+      if (!state.isEditing) return;
+      if (!save) state.text = state.editingOriginalText;
+      else state.text = editor.value;
+      state.isEditing = false;
+      editor.classList.add('hidden');
+      document.getElementById('textContent').value = state.text; // 同步左侧输入框
+      render();
+    }
+
+    function autoSizeEditor() {
+      editor.style.height = 'auto';
+      editor.style.height = Math.max(editor.scrollHeight, 20) + 'px';
+    }
+
+    // 编辑器按显示缩放比例对齐画布文字的字体、位置与特效
+    function syncEditorStyle() {
+      const rect = canvas.getBoundingClientRect();
+      const displayW = rect.width;
+      const displayH = rect.height;
+      const scale = displayW / canvas.width;
+      const boxW = state.textBoxWidth * displayW;
+
+      editor.style.left = (state.textX * displayW - boxW / 2) + 'px';
+      editor.style.top = (state.textY * displayH) + 'px';
+      editor.style.transform = 'translateY(-50%)';
+      editor.style.width = boxW + 'px';
+      editor.style.fontFamily = `"${state.fontFamily}"`;
+      editor.style.fontSize = (state.fontSize * scale) + 'px';
+      editor.style.fontWeight = state.fontWeight;
+      editor.style.lineHeight = '1.3';
+      editor.style.color = state.textColor;
+      editor.style.textAlign = 'center';
+      editor.style.background = 'transparent';
+      editor.style.border = 'none';
+      editor.style.outline = 'none';
+      editor.style.padding = '0';
+      editor.style.margin = '0';
+      editor.style.resize = 'none';
+      editor.style.overflow = 'hidden';
+      editor.style.whiteSpace = 'pre-wrap';
+      editor.style.wordBreak = 'break-word';
+      editor.style.caretColor = '#e8a838';
+
+      if (state.strokeWidth > 0) {
+        editor.style.webkitTextStroke = `${state.strokeWidth * 2 * scale}px ${state.strokeColor}`;
+      } else {
+        editor.style.webkitTextStroke = '';
+      }
+
+      if (state.shadowBlur > 0) {
+        const off = state.shadowBlur / 3 * scale;
+        editor.style.textShadow = `${off}px ${off}px ${state.shadowBlur * scale}px ${state.shadowColor}`;
+      } else {
+        editor.style.textShadow = '';
+      }
+    }
+
     // ===== 下载功能 =====
     function downloadImage() {
+      if (state.isEditing) finishEdit(true); // 导出前先提交就地编辑
       render(false); // 导出前隐藏编辑辅助线
       const link = document.createElement('a');
       link.download = `图文工坊_${Date.now()}.png`;
@@ -1177,6 +1306,8 @@
 
     // ===== 复制功能 =====
     async function copyImage() {
+      if (state.isEditing) finishEdit(true); // 导出前先提交就地编辑
+
       // 尝试使用现代 Clipboard API
       if (navigator.clipboard && navigator.clipboard.write) {
         try {
